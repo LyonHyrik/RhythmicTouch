@@ -1,14 +1,19 @@
 package com.lyon.rhythmictouch.ui
 
+import android.Manifest
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Handler
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.SystemClock
+import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -40,6 +45,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.res.stringResource
 import com.lyon.rhythmictouch.R
 import com.lyon.rhythmictouch.RhythmicConstants
+import com.lyon.rhythmictouch.capture.GlobalCaptureController
 import com.lyon.rhythmictouch.config.ConfigStore
 import com.lyon.rhythmictouch.config.LocaleHelper
 import kotlinx.coroutines.Dispatchers
@@ -75,18 +81,101 @@ fun SettingsScreen(
     val hideEmptyBandsPrefs = remember { context.getSharedPreferences(RhythmicConstants.PREF_NAME, android.content.Context.MODE_PRIVATE) }
     var hideEmptyBands by remember { mutableStateOf(hideEmptyBandsPrefs.getBoolean(RhythmicConstants.KEY_HIDE_EMPTY_BANDS, RhythmicConstants.DEFAULT_HIDE_EMPTY_BANDS)) }
 
+    var compatCapture by remember {
+        mutableStateOf(hideEmptyBandsPrefs.getBoolean(RhythmicConstants.KEY_COMPAT_CAPTURE, false))
+    }
+    var captureRunning by remember { mutableStateOf(GlobalCaptureController.isRunning()) }
+
+    fun setCompat(value: Boolean) {
+        compatCapture = value
+        hideEmptyBandsPrefs.edit().putBoolean(RhythmicConstants.KEY_COMPAT_CAPTURE, value).apply()
+    }
+
+    fun toast(message: String) {
+        Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
+    }
+
+    val projectionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.StartActivityForResult(),
+    ) { result ->
+        val data = result.data
+        val granted = result.resultCode == android.app.Activity.RESULT_OK && data != null
+        if (granted && GlobalCaptureController.start(context, result.resultCode, data)) {
+            setCompat(true)
+        } else {
+            setCompat(false)
+            toast(context.getString(
+                if (granted) R.string.toast_compat_start_failed else R.string.toast_compat_projection_denied
+            ))
+        }
+    }
+
+    val permissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions(),
+    ) { grants ->
+        val recordGranted = grants[Manifest.permission.RECORD_AUDIO]
+            ?: (context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED)
+        if (!recordGranted) {
+            setCompat(false)
+            toast(context.getString(R.string.toast_compat_need_record))
+        } else {
+            val request = GlobalCaptureController.createRequestIntent(context)
+            if (request == null) {
+                setCompat(false)
+                toast(context.getString(R.string.toast_compat_start_failed))
+            } else {
+                projectionLauncher.launch(request)
+            }
+        }
+    }
+
+    DisposableEffect(Unit) {
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(ctx: Context?, intent: Intent?) {
+                if (intent?.action != RhythmicConstants.ACTION_GLOBAL_CAPTURE_STATE) return
+                val running = intent.getBooleanExtra(RhythmicConstants.EXTRA_CAPTURE_RUNNING, false)
+                captureRunning = running
+                // The projection token does not survive a process restart, so if the service
+                // reports that it is no longer running we must drop the (stale) preference too.
+                if (!running && compatCapture) setCompat(false)
+            }
+        }
+        val filter = IntentFilter(RhythmicConstants.ACTION_GLOBAL_CAPTURE_STATE)
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                context.registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED)
+            } else {
+                @Suppress("UnspecifiedRegisterReceiverFlag")
+                context.registerReceiver(receiver, filter)
+            }
+        } catch (_: Throwable) {}
+        onDispose {
+            try {
+                context.unregisterReceiver(receiver)
+            } catch (_: Throwable) {}
+        }
+    }
+
     LaunchedEffect(Unit) {
+        // A MediaProjection token cannot be reused after the process dies; if the preference
+        // still says "on" but the service is not actually running, reflect reality.
+        if (compatCapture && !GlobalCaptureController.isRunning()) {
+            setCompat(false)
+        }
         withContext(Dispatchers.IO) {
             try {
                 val prefs = context.getSharedPreferences("vibrator_cal", android.content.Context.MODE_PRIVATE)
                 val cached = prefs.getLong("effectiveMinIntervalMs", 0L)
-                if (cached > 0) {
+                val cachedVersion = prefs.getInt("cal_version", 0)
+                if (cached > 0 && cachedVersion == RhythmicConstants.VIBRATOR_CAL_VERSION) {
                     vibratorCalMinMs = cached
                 } else {
                     val vibrator = context.getSystemService(android.os.Vibrator::class.java)
                     if (vibrator != null && vibrator.hasVibrator()) {
-                        val testIntervals = longArrayOf(20, 25, 30, 35, 40, 45, 50, 60, 70, 80)
-                        var result = 50L
+                        // First interval that keeps timing is the smallest usable one; stop there
+                        // instead of returning the largest tested value (which used to be 80ms).
+                        val testIntervals = longArrayOf(33, 40, 50, 60, 70, 80)
+                        var result = testIntervals.last()
                         for (interval in testIntervals) {
                             val count = 10
                             val times = mutableListOf<Long>()
@@ -106,13 +195,16 @@ fun SettingsScreen(
                             val max = actual.maxOrNull() ?: 0L
                             if (avg <= interval * 1.3 && max <= interval * 2.0) {
                                 result = interval
-                            } else {
                                 break
                             }
                             Thread.sleep(100)
                         }
                         vibratorCalMinMs = result
-                        prefs.edit().putLong("effectiveMinIntervalMs", result).putLong("timestamp", System.currentTimeMillis()).apply()
+                        prefs.edit()
+                            .putLong("effectiveMinIntervalMs", result)
+                            .putInt("cal_version", RhythmicConstants.VIBRATOR_CAL_VERSION)
+                            .putLong("timestamp", System.currentTimeMillis())
+                            .apply()
                     }
                 }
             } catch (_: Throwable) {}
@@ -449,6 +541,61 @@ fun SettingsScreen(
                 title = stringResource(R.string.setting_auto_sync),
                 summary = stringResource(R.string.setting_auto_sync_desc),
             )
+
+            if (GlobalCaptureController.isSupported()) {
+                SuperSwitch(
+                    checked = compatCapture,
+                    onCheckedChange = { checked ->
+                        if (!checked) {
+                            setCompat(false)
+                            GlobalCaptureController.stop(context)
+                        } else {
+                            setCompat(true)
+                            val required = mutableListOf(Manifest.permission.RECORD_AUDIO)
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                                required += Manifest.permission.POST_NOTIFICATIONS
+                            }
+                            val missing = required.filter {
+                                context.checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED
+                            }
+                            if (missing.isNotEmpty()) {
+                                permissionLauncher.launch(missing.toTypedArray())
+                            } else {
+                                val request = GlobalCaptureController.createRequestIntent(context)
+                                if (request == null) {
+                                    setCompat(false)
+                                    toast(context.getString(R.string.toast_compat_start_failed))
+                                } else {
+                                    projectionLauncher.launch(request)
+                                }
+                            }
+                        }
+                    },
+                    title = stringResource(R.string.setting_compat_capture),
+                    summary = if (compatCapture && captureRunning) {
+                        stringResource(R.string.setting_compat_capture_running)
+                    } else {
+                        stringResource(R.string.setting_compat_capture_desc)
+                    },
+                )
+            } else {
+                Card(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 8.dp),
+                ) {
+                    Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp)) {
+                        Text(
+                            text = stringResource(R.string.setting_compat_capture),
+                            color = MiuixTheme.colorScheme.onSurfaceContainer,
+                        )
+                        Text(
+                            text = stringResource(R.string.setting_compat_capture_requires),
+                            color = MiuixTheme.colorScheme.onSurfaceContainerVariant,
+                        )
+                    }
+                }
+            }
 
             SmallTitle(stringResource(R.string.section_log))
 

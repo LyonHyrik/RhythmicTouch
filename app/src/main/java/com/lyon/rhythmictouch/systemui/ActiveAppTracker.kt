@@ -13,10 +13,17 @@ class ActiveAppTracker(context: Context) {
     private val packageManager = context.packageManager
     private val uidCache = HashMap<Int, String>()
 
+    /**
+     * UIDs that currently have audio that is actually playing. Apps that only hold a paused /
+     * idle / stopped player are deliberately excluded: keeping a Visualizer attached to a paused
+     * session keeps that app's focus alive and produces silence, which prevented a second,
+     * genuinely-playing app from being detected.
+     */
     @Volatile
     var activeUids: List<Int> = emptyList()
         private set
 
+    /** Sessions that are actually playing (paused/idle/stopped filtered out). */
     @Volatile
     var activeSessions: List<Int> = emptyList()
         private set
@@ -107,30 +114,39 @@ class ActiveAppTracker(context: Context) {
                 val pkgName = packageForUid(uid)
                 log("🔍 [$index] Audio config: uid=$uid pkg=$pkgName raw=$str")
                 
-                // Accept 'created'/'paused' too. During the first frames of playback the state is often not
-                // yet 'started', and filtering on it delays recognition until the first beat has
-                // already leaked past the whitelist. Only an explicitly unparsed state is skipped.
+                // Distinguish players that are actually rendering audio from ones that merely
+                // hold a paused/idle/stopped player. Accept 'created' (and an unparsed state)
+                // as playing because during the first frames of playback the state is often
+                // not yet reported as 'started'.
                 val state = parseState(str)
-                if (state.isNotEmpty() && state == "stopped") {
-                    log("⏭️ Skipping stopped config at index=$index")
-                    return@forEachIndexed
+                val isPlaying = when (state) {
+                    "paused", "stopped", "idle" -> false
+                    else -> true
                 }
-                
+
                 val session = parseSession(str)
                 val isAAudio = "AAudio" in str
                 val hasInvalidSession = "sessionId:-1" in str
-                
-                log("🔎 Parsed: type=${if (isAAudio) "AAudio" else "Other"}, session=$session, invalidSession=$hasInvalidSession")
-                
+
+                log("🔎 Parsed: type=${if (isAAudio) "AAudio" else "Other"}, session=$session, state=$state, playing=$isPlaying")
+
+                if (!isPlaying) {
+                    // Keep the session->package binding fresh even while paused so identity can
+                    // resolve the instant playback resumes, but do not treat it as active.
+                    if (session > 0) pkgName?.let { rememberSessionPkg(session, it) }
+                    log("⏸️ Skipping non-playing config at index=$index (state=$state)")
+                    return@forEachIndexed
+                }
+
                 if (isAAudio && hasInvalidSession) {
                     log("🎮🎮🎮 Detected AAudio app: $pkgName (uid=$uid, sessionId=-1) 🎮🎮🎮")
                     detectedAAudio = true
                     uids += uid
-                    sessions += -9999
-                    // AAudio reports sessionId -1; bind the synthetic -9999 so isBlocked can
+                    sessions += AAUDIO_SESSION
+                    // AAudio reports sessionId -1; bind the synthetic session so isBlocked can
                     // still resolve identity for AAudio-only players (e.g. Phira).
                     pkgName?.let { rememberSessionPkg(AAUDIO_SESSION, it) }
-                    log("✅✅✅ AAudio app added with special session ID (-9999) ✅✅✅")
+                    log("✅✅✅ AAudio app added with special session ID ($AAUDIO_SESSION) ✅✅✅")
                 } else if (session > 0) {
                     uids += uid
                     sessions += session
@@ -162,7 +178,22 @@ class ActiveAppTracker(context: Context) {
         activeStartedSessions = startedSessions.toList()
     }
 
+    /** True when at least one app is actually playing (paused players do not count). */
+    fun hasPlayingAudio(): Boolean = activeSessions.isNotEmpty()
+
+    /**
+     * Chooses the session the Visualizer should attach to.
+     *
+     * @return [NO_SESSION] when nothing is playing (caller should detach to release focus),
+     *   0 for "multiple apps / global mix" (attach the global Visualizer), [AAUDIO_SESSION]
+     *   for an AAudio-only player (attach the global Visualizer), or a concrete session id.
+     */
     fun primarySessionId(): Int {
+        if (!hasPlayingAudio()) {
+            log("🎯 primarySessionId()=NO_SESSION (nothing playing)")
+            return NO_SESSION
+        }
+
         val distinctApps = mergedActiveUids
             .filterNot { isSystemUid(it) }
             .mapNotNull { packageForUid(it) }
@@ -175,26 +206,35 @@ class ActiveAppTracker(context: Context) {
         }
 
         // Priority 1: Return AAudio session (-9999) if detected (for Phira support)
-        val aaudioIndex = activeSessions.indexOf(-9999)
+        val aaudioIndex = activeSessions.indexOf(AAUDIO_SESSION)
         if (aaudioIndex >= 0) {
-            val pkg = packageForUid(activeUids.getOrNull(aaudioIndex) ?: 0)
-            log("🎯 primarySessionId()=-9999 (AAudio mode) for package=$pkg → Will use Global Visualizer!")
-            return -9999
+            val pkg = packageForSession(AAUDIO_SESSION) ?: packageForUid(activeUids.getOrNull(aaudioIndex) ?: 0)
+            log("🎯 primarySessionId()=$AAUDIO_SESSION (AAudio mode) for package=$pkg → Will use Global Visualizer!")
+            return AAUDIO_SESSION
         }
-        
+
         // Priority 2: Prefer a session that is actually rendering audio. Apps often register a
         // pair of players (an idle MediaPlayer plus the live AudioTrack) and list order
         // puts the idle one first; the Visualizer yields an all-zero FFT for those, which
         // previously left level stuck at 0.00 with no visible error.
         val sessionId = activeStartedSessions.firstOrNull()
             ?: activeSessions.firstOrNull()
-            ?: 0
+            ?: NO_SESSION
         if (sessionId > 0) {
             val pkg = packageForSession(sessionId) ?: packageForUid(activeUids.firstOrNull() ?: 0)
             log("🎯 primarySessionId()=$sessionId for package=$pkg (started=${activeStartedSessions})")
         }
         return sessionId
     }
+
+    /**
+     * A concrete playing session that can be tried when the global Visualizer(0) fails to attach.
+     * Returns 0 when no concrete session is available.
+     */
+    fun fallbackSessionId(): Int =
+        activeStartedSessions.firstOrNull { it > 0 }
+            ?: activeSessions.firstOrNull { it > 0 }
+            ?: 0
 
     /**
      * @param attachedSession session id the Visualizer is currently attached to, so identity can
@@ -301,28 +341,33 @@ class ActiveAppTracker(context: Context) {
         RhythmicLog.x(TAG, msg)
     }
 
-    private companion object {
+    companion object {
         /** getActivePlaybackConfigurations() is a binder call; 200ms keeps the identity window
          *  small enough to beat the first audible beat without hammering audio service. */
-        const val REFRESH_INTERVAL_MS = 200L
+        private const val REFRESH_INTERVAL_MS = 200L
         /** How long a package stays "active" after it drops out of the active playback list.
          *  Covers the AudioTrack start/stop state transitions and config re-registration gaps. */
-        const val PKG_GRACE_MS = 1200L
+        private const val PKG_GRACE_MS = 1200L
         /** How long a learned session->package binding stays usable. */
-        const val SESSION_GRACE_MS = 3000L
-        /** Synthetic session id used for AAudio streams, which report sessionId -1. */
-        const val AAUDIO_SESSION = -9999
-        const val TAG = "RhythmicTouch"
+        private const val SESSION_GRACE_MS = 3000L
 
-        val SESSION_RE = Regex("state:(\\w+)")
-        val SESSION_ID_RE = Regex("sessionId:(\\d+)")
+        private const val TAG = "RhythmicTouch"
 
-        val uidMethod: Method? by lazy {
+        private val SESSION_RE = Regex("state:(\\w+)")
+        private val SESSION_ID_RE = Regex("sessionId:(\\d+)")
+
+        private val uidMethod: Method? by lazy {
             try {
                 AudioPlaybackConfiguration::class.java.getMethod("getClientUid")
             } catch (t: Throwable) {
                 null
             }
         }
+
+        /** Synthetic session id used for AAudio streams, which report sessionId -1. */
+        const val AAUDIO_SESSION = -9999
+
+        /** Sentinel returned by primarySessionId() when nothing is actually playing. */
+        const val NO_SESSION = Int.MIN_VALUE
     }
 }

@@ -28,8 +28,11 @@ class NativeAudioInterceptor private constructor() {
     @Volatile
     private var lastWriteTimeMs = 0L
 
+    // Before any real AudioTrack cadence is measured, assume a fast (~25fps) frame rate so AAudio
+    // apps (e.g. Phira) are not throttled to 10 frames/s while nothing else is playing. Once a real
+    // AudioTrack is observed this converges to its actual write interval.
     @Volatile
-    private var detectedIntervalMs = 100L
+    private var detectedIntervalMs = 40L
 
     @Volatile
     private var syncEnabled = false
@@ -414,8 +417,9 @@ class NativeAudioInterceptor private constructor() {
     private var lastBroadcastTimeMs = 0L
 
     private fun processAudioData(buffer: Any, offset: Int, size: Int, source: String) {
+        if (!RhythmicRuntime.detectionEnabled) return
         if (size < 64) return
-        
+
         val now = SystemClock.elapsedRealtime()
         if (lastWriteTimeMs > 0L) {
             val delta = now - lastWriteTimeMs

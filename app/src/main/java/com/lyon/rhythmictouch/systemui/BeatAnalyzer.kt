@@ -141,13 +141,14 @@ class BeatAnalyzer {
         val lowOnset = ((bands[0] - preUpdatePrevBands[0]) + (bands[1] - preUpdatePrevBands[1]) + (bands[2] - preUpdatePrevBands[2])).coerceAtLeast(0f) / 3f
         val midOnset = ((bands[3] - preUpdatePrevBands[3]) + (bands[4] - preUpdatePrevBands[4]) + (bands[5] - preUpdatePrevBands[5])).coerceAtLeast(0f) / 3f
         val totalLevel = level
-        
-        val beat = when {
-            lowEnergy > 0.06f && lowOnset > 0.015f -> true
-            midEnergy > 0.10f && midOnset > 0.02f -> true
-            totalLevel > 0.25f && (lowOnset > 0.01f || midOnset > 0.015f) -> true
-            else -> false
-        } && nowMs - lastBeatMs >= 70
+
+        // Only a *real* attack counts as a beat. The old logic also fired on tiny onsets as long as
+        // the overall level was high, which made sustained/noisy passages vibrate "blindly". A
+        // genuine note/bass hit rises sharply against the decayed per-band peak, whereas a held
+        // tone only drifts by ~0.005-0.02 per frame, so these floors separate the two cleanly.
+        val lowAttack = lowEnergy > 0.08f && lowOnset > 0.05f
+        val midAttack = midEnergy > 0.12f && midOnset > 0.06f
+        val beat = (lowAttack || midAttack) && nowMs - lastBeatMs >= 70
         
         if (beat) {
             lastBeatMs = nowMs

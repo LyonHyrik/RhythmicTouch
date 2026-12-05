@@ -33,8 +33,30 @@ class RhythmicEngine(context: Context) {
     @Volatile
     private var capturer: AudioCapturer? = null
 
+    // Observing is tracked separately per source: the monitor screen (app) and the quick-settings
+    // tile. Either one alone is enough to keep status broadcasts flowing, and stopping one must
+    // not silence the other.
     @Volatile
-    private var observing = false
+    private var appObserving = false
+
+    @Volatile
+    private var tileObserving = false
+
+    private val observing: Boolean
+        get() = appObserving || tileObserving
+
+    /** When false the engine does no capture / analysis / vibration work at all. */
+    @Volatile
+    private var detectionActive = false
+
+    @Volatile
+    private var wasBlocked = false
+
+    @Volatile
+    private var lastDeviceQueryMs = 0L
+
+    @Volatile
+    private var cachedDeviceAddress = "speaker"
 
     @Volatile
     private var lastStatusMs = 0L
@@ -72,35 +94,70 @@ class RhythmicEngine(context: Context) {
         val cap = AudioCapturer.create()
         capturer = cap
         cap.setFftListener(::onFftData)
-        // Capture may legitimately fail while idle (Visualizer has no session to attach to and
-        // the AudioRecord fallback is disabled to protect BT routing). That must NOT be reported
-        // as "module not running" — the engine is loaded and will attach as soon as playback
-        // starts. engineActive tracks module/engine liveness, not current audio availability.
-        val captureStarted = cap.startDefault()
+        // Capture is only attached when detection is enabled and something is playing. The engine
+        // itself stays "loaded" regardless — engineActive tracks module/engine liveness, not
+        // current audio availability.
         LiveState.engineActive = true
-        log("capturer startDefault=$captureStarted (idle is OK), engineActive=true, samplingRate=${cap.samplingRate}, captureSize=${cap.captureSize}")
-        configBridge.refresh(force = true)
+        val initial = configBridge.refresh(force = true)
+        log("engineActive=true, detectionEnabled=${initial.enabled}, samplingRate=${cap.samplingRate}, captureSize=${cap.captureSize}")
         DaemonManager.start(appContext)
 
         flatDetector.onStateChanged = { paused ->
             driver.flatPaused = paused
+            if (paused) driver.cancelPending()
             log("Flat detector: paused=$paused")
         }
-        flatDetector.start()
 
-        driver.calibrate(appContext) { minMs ->
-            try {
-                val bundle = android.os.Bundle().apply { putLong("vibrator_min_ms", minMs) }
-                val result = appContext.contentResolver.call(
-                    android.net.Uri.parse("content://${RhythmicConstants.PROVIDER_AUTHORITY}"),
-                    "set_vibrator_calibration", null, bundle
-                )
-                XposedBridge.log("[RhythmicTouch] 🎯 Calibration result sent to app: minMs=$minMs, providerResult=$result")
-            } catch (e: Throwable) {
-                XposedBridge.log("[RhythmicTouch] ❌ Calibration ContentProvider call failed: ${e.message}")
+        if (initial.enabled) {
+            driver.calibrate(appContext) { minMs ->
+                try {
+                    val bundle = android.os.Bundle().apply { putLong("vibrator_min_ms", minMs) }
+                    val result = appContext.contentResolver.call(
+                        android.net.Uri.parse("content://${RhythmicConstants.PROVIDER_AUTHORITY}"),
+                        "set_vibrator_calibration", null, bundle
+                    )
+                    XposedBridge.log("[RhythmicTouch] 🎯 Calibration result sent to app: minMs=$minMs, providerResult=$result")
+                } catch (e: Throwable) {
+                    XposedBridge.log("[RhythmicTouch] ❌ Calibration ContentProvider call failed: ${e.message}")
+                }
             }
         }
+        applyDetectionEnabled(initial.enabled)
         startSessionWatcher()
+    }
+
+    /**
+     * Turns detection on/off. When off we release the Visualizer and stop the sensor so the
+     * module is completely idle (the hooks remain installed but every hot path early-returns).
+     */
+    private fun applyDetectionEnabled(enabled: Boolean) {
+        if (!enabled) {
+            if (detectionActive) log("Detection disabled → releasing capture/sensors")
+            detectionActive = false
+            RhythmicRuntime.detectionEnabled = false
+            wasBlocked = false
+            try {
+                capturer?.detach()
+            } catch (_: Throwable) {}
+            flatDetector.stop()
+            driver.cancelPending()
+            driver.stop()
+            driver.resetAdaptiveContext()
+            attachedSession = ActiveAppTracker.NO_SESSION
+            attachFailed = false
+            return
+        }
+
+        val wasInactive = !detectionActive
+        detectionActive = true
+        RhythmicRuntime.detectionEnabled = true
+        if (wasInactive) {
+            log("Detection enabled → resuming")
+            attachedSession = ActiveAppTracker.NO_SESSION
+            attachFailed = false
+            lastAttachTryMs = 0L
+            flatDetector.refreshEnabled()
+        }
     }
 
     private fun startSessionWatcher() {
@@ -109,6 +166,14 @@ class RhythmicEngine(context: Context) {
                 val e = capturer ?: return
 
                 val now = SystemClock.elapsedRealtime()
+
+                if (!detectionActive) {
+                    // No capture work while disabled; just keep the heartbeat/observe path alive
+                    // and poll slowly in case an enable broadcast was missed.
+                    broadcastHeartbeat()
+                    statusHandler.postDelayed(this, DISABLED_WATCH_MS)
+                    return
+                }
 
                 if (phiraActive && now - lastPhiraDataTimeMs > PHIRA_TIMEOUT_MS) {
                     phiraActive = false
@@ -119,27 +184,53 @@ class RhythmicEngine(context: Context) {
                 activeTracker.daemonUids = DaemonManager.refresh()
                 val session = activeTracker.primarySessionId()
                 val needRetry = attachFailed && now - lastAttachTryMs >= ATTACH_RETRY_MS
-                
+
                 if (session != attachedSession || needRetry) {
-                    attachedSession = session
                     lastAttachTryMs = now
-                    
-                    log("Session switch: $attachedSession")
-                    
-                    if (session == 0) {
-                        attachFailed = !e.attachToSession(0)
-                        log("Global Visualizer: ${if (!attachFailed) "✅" else "❌"}")
-                    } else if (session > 0) {
-                        attachFailed = !e.attachToSession(session)
-                        log("Player session $session: ${if (!attachFailed) "✅" else "❌"}")
+                    log("Session switch: $attachedSession -> $session")
+                    attachedSession = session
+                    attachFailed = false
+
+                    when {
+                        session == ActiveAppTracker.NO_SESSION -> {
+                            // Nothing is playing: release the Visualizer so we don't keep a
+                            // paused app's audio focus alive or hold a silent capture open.
+                            e.detach()
+                            log("No playing session → Visualizer detached")
+                        }
+                        session == ActiveAppTracker.AAUDIO_SESSION -> {
+                            attachFailed = !e.attachToSession(0)
+                            log("AAudio → Global Visualizer: ${if (!attachFailed) "✅" else "❌"}")
+                        }
+                        session == 0 -> {
+                            if (e.attachToSession(0)) {
+                                attachFailed = false
+                                log("Global Visualizer: ✅")
+                            } else {
+                                // Global mix may be unavailable (e.g. disabled on some A13
+                                // builds). Fall back to a concrete playing session.
+                                val fb = activeTracker.fallbackSessionId()
+                                if (fb > 0 && e.attachToSession(fb)) {
+                                    attachFailed = false
+                                    log("Global Visualizer failed → fallback session $fb ✅")
+                                } else {
+                                    attachFailed = true
+                                    log("Global Visualizer: ❌ (fallback=$fb)")
+                                }
+                            }
+                        }
+                        session > 0 -> {
+                            attachFailed = !e.attachToSession(session)
+                            log("Player session $session: ${if (!attachFailed) "✅" else "❌"}")
+                        }
                     }
-                    
+
                     if (attachFailed) {
                         log("Attachment FAILED for session=$session! Will retry in ${ATTACH_RETRY_MS}ms")
                     }
                 }
-                
-                if (!phiraActive) {
+
+                if (session != ActiveAppTracker.NO_SESSION && !phiraActive) {
                     e.getFftSnapshot()?.let { onFftData(it, e.samplingRate) }
                 }
                 broadcastHeartbeat()
@@ -172,6 +263,7 @@ class RhythmicEngine(context: Context) {
                     putExtra(RhythmicConstants.EXTRA_TREBLE, LiveState.treble)
                     putExtra(RhythmicConstants.EXTRA_BEAT, LiveState.beat)
                     putExtra(RhythmicConstants.EXTRA_BLOCKED, LiveState.blocked)
+                    putExtra(RhythmicConstants.EXTRA_ACTIVE_APP, activeTracker.primaryApp() ?: LiveState.activeApp)
                     putExtra(RhythmicConstants.EXTRA_VIBRATION_MODE, driver.currentMode)
                 }
                 appContext.sendBroadcast(intent)
@@ -183,17 +275,20 @@ class RhythmicEngine(context: Context) {
 
     fun stop() {
         LiveState.engineActive = false
+        detectionActive = false
+        RhythmicRuntime.detectionEnabled = false
         capturer?.stop()
         capturer?.release()
         capturer = null
         flatDetector.stop()
+        driver.cancelPending()
         driver.stop()
     }
 
-    fun setObserving(value: Boolean) {
-        observing = value
-        LiveState.observing = value
-        log("setObserving -> $value")
+    fun setObserving(value: Boolean, fromTile: Boolean = false) {
+        if (fromTile) tileObserving = value else appObserving = value
+        LiveState.observing = observing
+        log("setObserving(fromTile=$fromTile) -> app=$appObserving tile=$tileObserving")
     }
 
     fun refreshConfig(): com.lyon.rhythmictouch.config.RhythmicConfig {
@@ -201,13 +296,22 @@ class RhythmicEngine(context: Context) {
         RhythmicLog.mode = config.logMode
         driver.updateParams(config.vibrationParams)
         driver.updateDelayMs(config.vibrationDelay.toLong())
-        flatDetector.refreshEnabled()
-        log("refreshConfig: active profile params applied, heavyLong=${config.vibrationParams.ampOf(com.lyon.rhythmictouch.config.VibrationParams.KEY_HEAVY_LONG)}%/${config.vibrationParams.durOf(com.lyon.rhythmictouch.config.VibrationParams.KEY_HEAVY_LONG)}ms delay=${config.vibrationDelay}ms flatDetection=${config.flatDetection}")
+        applyDetectionEnabled(config.enabled)
+        if (detectionActive) flatDetector.refreshEnabled()
+        log("refreshConfig: enabled=${config.enabled}, delay=${config.vibrationDelay}ms flatDetection=${config.flatDetection}")
         return config
     }
 
     private fun getCurrentOutputDeviceAddress(): String {
-        val devices = audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+        // getDevices() is a binder call; the FFT path runs every ~33ms, so cache it briefly.
+        val now = SystemClock.elapsedRealtime()
+        if (now - lastDeviceQueryMs < DEVICE_QUERY_INTERVAL_MS) return cachedDeviceAddress
+        lastDeviceQueryMs = now
+        val devices = try {
+            audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+        } catch (_: Throwable) {
+            emptyArray()
+        }
         for (device in devices) {
             when (device.type) {
                 AudioDeviceInfo.TYPE_BLUETOOTH_A2DP,
@@ -215,13 +319,20 @@ class RhythmicEngine(context: Context) {
                 AudioDeviceInfo.TYPE_BLE_HEADSET,
                 AudioDeviceInfo.TYPE_BLE_SPEAKER -> {
                     val addr = device.address
-                    if (addr.isNotBlank() && addr != "00:00:00:00:00:00") return addr
+                    if (addr.isNotBlank() && addr != "00:00:00:00:00:00") {
+                        cachedDeviceAddress = addr
+                        return addr
+                    }
                 }
                 AudioDeviceInfo.TYPE_WIRED_HEADSET,
                 AudioDeviceInfo.TYPE_WIRED_HEADPHONES,
-                AudioDeviceInfo.TYPE_USB_HEADSET -> return "headphone"
+                AudioDeviceInfo.TYPE_USB_HEADSET -> {
+                    cachedDeviceAddress = "headphone"
+                    return "headphone"
+                }
             }
         }
+        cachedDeviceAddress = "speaker"
         return "speaker"
     }
 
@@ -242,6 +353,7 @@ class RhythmicEngine(context: Context) {
     }
 
     fun onExternalFftData(fft: ByteArray, samplingRate: Int) {
+        if (!detectionActive || !RhythmicRuntime.detectionEnabled) return
         phiraActive = true
         lastPhiraDataTimeMs = SystemClock.elapsedRealtime()
         log("📥 onExternalFftData called: size=${fft.size}, rate=$samplingRate")
@@ -250,6 +362,10 @@ class RhythmicEngine(context: Context) {
     }
 
     private fun onFftData(fft: ByteArray, samplingRate: Int, isPhira: Boolean = false) {
+        if (!detectionActive || !RhythmicRuntime.detectionEnabled) return
+        // While an external FFT source (Phira's Oboe hook or the MediaProjection capture) is
+        // streaming, ignore the Visualizer listener so the two sources are not analyzed twice.
+        if (!isPhira && phiraActive) return
         val now = SystemClock.elapsedRealtime()
         
         if (!isPhira) {
@@ -321,13 +437,12 @@ class RhythmicEngine(context: Context) {
             configBridge.writeCache(updated)
         }
 
-        log("🔍 DEBUG: enabled=${config.enabled}, whitelistMode=${config.whitelistMode}, scopeApps=$effectiveScopeApps, isBlocked=${activeTracker.isBlocked(config.whitelistMode, effectiveScopeApps)}, quiet=${config.quietPeriods.any { it.isActiveNow() }}, blocked=$blocked, level=${"%.2f".format(result.level)}, foreground=$foregroundApp, matchedProfile=${matchedProfile?.name ?: "默认"}")
-        
-        if (blocked) {
-            log("❌ VIBRATION BLOCKED! driver.stop() called")
-        } else {
-            log("✅ VIBRATION ALLOWED! driver.onAnalysis() called with intensity=${config.intensity}")
-        }
+        log("🔍 DEBUG: enabled=${config.enabled}, whitelistMode=${config.whitelistMode}, scopeApps=$effectiveScopeApps, blocked=$blocked, level=${"%.2f".format(result.level)}, foreground=$foregroundApp, matchedProfile=${matchedProfile?.name ?: "默认"}")
+
+        // If we just became blocked, drop any vibration that was scheduled with a delay so the
+        // user does not feel a stray pulse after (for example) switching to a blacklisted app.
+        if (blocked && !wasBlocked) driver.cancelPending()
+        wasBlocked = blocked
 
         LiveState.level = result.level
         LiveState.bass = result.bass()
@@ -342,9 +457,8 @@ class RhythmicEngine(context: Context) {
         LiveState.markUpdated()
 
         if (blocked) {
-            log("❌ VIBRATION BLOCKED! driver.stop() called")
+            log("❌ Vibration blocked (enabled=${config.enabled}, app=$foregroundApp)")
         } else {
-            log("🔍 Before driver: bands.size=${result.bands.size}, first5=${result.bands.take(5)}, level=${"%.2f".format(result.level)}, device=$deviceAddr, intensity=$effectiveIntensity%, delay=${effectiveDelay}ms")
             driver.onAnalysis(result, effectiveIntensity.toFloat() / 100f, now)
         }
 
@@ -391,8 +505,10 @@ class RhythmicEngine(context: Context) {
         const val HEARTBEAT_INTERVAL_MS = 1000L
         const val PROBE_INTERVAL_MS = 5000L
         const val SESSION_WATCH_MS = 100L
+        const val DISABLED_WATCH_MS = 1500L
         const val ATTACH_RETRY_MS = 2000L
         const val PHIRA_TIMEOUT_MS = 2000L
+        const val DEVICE_QUERY_INTERVAL_MS = 2000L
         const val TAG = "RhythmicTouch"
     }
 }

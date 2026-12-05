@@ -7,6 +7,7 @@ import android.os.Looper
 import android.os.SystemClock
 import android.os.VibrationEffect
 import android.os.Vibrator
+import com.lyon.rhythmictouch.RhythmicConstants
 import com.lyon.rhythmictouch.config.VibrationParams
 import java.util.LinkedList
 import java.util.concurrent.CountDownLatch
@@ -18,12 +19,18 @@ class VibratorDriver(private val vibrator: Vibrator?, private val analyzer: Beat
         private const val TAG = "RhythmicVib"
         private const val HISTORY_SIZE = 200
         private const val BASELINE_UPDATE_INTERVAL = 30
-        private const val MIN_VIBRATE_INTERVAL_MS = 50L
+        // One Visualizer frame is ~33ms; keep the gate at or below that so we never drop a whole
+        // frame just because of the global interval. The real per-mode pacing lives elsewhere.
+        private const val MIN_VIBRATE_INTERVAL_MS = 33L
+        private const val MIN_PROBE_MS = 15L
+        private const val MAX_PROBE_MS = 200L
     }
 
+    @Volatile
     private var lastVibrateMs = 0L
     private var prevTotalEnergy = 0f
     private var prevLowEnergy = 0f
+    private var prevMidEnergy = 0f
     var currentMode: String = "安静"
         private set
 
@@ -41,15 +48,19 @@ class VibratorDriver(private val vibrator: Vibrator?, private val analyzer: Beat
     var flatPaused = false
 
     private val vibrateHandler = Handler(Looper.getMainLooper())
-    private val pendingRunnables = mutableSetOf<Runnable>()
+    private val pendingRunnables = java.util.Collections.synchronizedSet(mutableSetOf<Runnable>())
+    private val lastModeMs = java.util.Collections.synchronizedMap(HashMap<String, Long>())
 
     fun updateParams(newParams: VibrationParams) {
+        if (newParams == params) return
         params = newParams
         RhythmicLog.d(TAG, "🎛️ [PARAMS] updated: heavyLong=${params.ampOf(VibrationParams.KEY_HEAVY_LONG)}%/${params.durOf(VibrationParams.KEY_HEAVY_LONG)}ms softTick=${params.ampOf(VibrationParams.KEY_SOFT_TICK)}%/${params.durOf(VibrationParams.KEY_SOFT_TICK)}ms")
     }
 
     fun updateDelayMs(newDelayMs: Long) {
-        delayMs = newDelayMs.coerceIn(0L, 1000L)
+        val coerced = newDelayMs.coerceIn(0L, 1000L)
+        if (coerced == delayMs) return
+        delayMs = coerced
         RhythmicLog.d(TAG, "⏱️ [DELAY] updated: ${delayMs}ms")
     }
 
@@ -58,13 +69,34 @@ class VibratorDriver(private val vibrator: Vibrator?, private val analyzer: Beat
             RhythmicLog.x(TAG, "🎯 calibrate() SKIPPED: vibrator=${vibrator != null}")
             return
         }
+        // Reuse the previously measured minimum interval instead of firing ~100 probe pulses on
+        // every SystemUI restart. The value only depends on the hardware, not on session state.
+        if (ctx != null) {
+            try {
+                val prefs = ctx.getSharedPreferences("vibrator_cal", android.content.Context.MODE_PRIVATE)
+                val cached = prefs.getLong("effectiveMinIntervalMs", 0L)
+                val cachedVersion = prefs.getInt("cal_version", 0)
+                if (cached in MIN_PROBE_MS..MAX_PROBE_MS &&
+                    cachedVersion == RhythmicConstants.VIBRATOR_CAL_VERSION
+                ) {
+                    effectiveMinIntervalMs = cached
+                    onResult?.invoke(cached)
+                    RhythmicLog.x(TAG, "🎯 calibrate() using cached value: ${cached}ms (v$cachedVersion)")
+                    return
+                }
+                RhythmicLog.x(TAG, "🎯 stale calibration cache (${cached}ms, v$cachedVersion) → re-measuring")
+            } catch (_: Throwable) {}
+        }
         RhythmicLog.x(TAG, "🎯 calibrate() ENTERED")
         val calThread = HandlerThread("vibrator-calibrate").apply { start() }
         val calHandler = Handler(calThread.looper)
         calHandler.post {
             try {
-                val testIntervals = longArrayOf(20, 25, 30, 35, 40, 45, 50, 60, 70, 80)
-                var result = MIN_VIBRATE_INTERVAL_MS
+                // Ascending: the FIRST interval that keeps timing is the smallest usable gap, so
+                // stop there. The old code kept the last passing one (=80ms on fast hardware),
+                // which throttled dense short pulses far more than the device actually needed.
+                val testIntervals = longArrayOf(33, 40, 50, 60, 70, 80)
+                var result = testIntervals.last()
                 var probesDone = 0
 
                 for (interval in testIntervals) {
@@ -96,7 +128,6 @@ class VibratorDriver(private val vibrator: Vibrator?, private val analyzer: Beat
 
                     if (avgActual <= interval * 1.3 && maxActual <= interval * 2.0) {
                         result = interval
-                    } else {
                         break
                     }
 
@@ -109,6 +140,7 @@ class VibratorDriver(private val vibrator: Vibrator?, private val analyzer: Beat
                     ctx.getSharedPreferences("vibrator_cal", android.content.Context.MODE_PRIVATE)
                         .edit()
                         .putLong("effectiveMinIntervalMs", result)
+                        .putInt("cal_version", RhythmicConstants.VIBRATOR_CAL_VERSION)
                         .putInt("probesDone", probesDone)
                         .putLong("timestamp", System.currentTimeMillis())
                         .apply()
@@ -176,8 +208,31 @@ class VibratorDriver(private val vibrator: Vibrator?, private val analyzer: Beat
         historyBuffer.clear()
         sampleCount = 0
         dominanceSmoothed = 0f
-        pendingRunnables.forEach { vibrateHandler.removeCallbacks(it) }
-        pendingRunnables.clear()
+        lastModeMs.clear()
+        lastVibrateMs = 0L
+        synchronized(pendingRunnables) {
+            pendingRunnables.forEach { vibrateHandler.removeCallbacks(it) }
+            pendingRunnables.clear()
+        }
+    }
+
+    /**
+     * Cancel vibration that is scheduled (delay) or currently playing. Called when the module is
+     * turned off / a quiet period starts / the current app becomes blocked, so no stray pulse is
+     * felt after the fact.
+     */
+    fun cancelPending() {
+        synchronized(pendingRunnables) {
+            pendingRunnables.forEach { vibrateHandler.removeCallbacks(it) }
+            pendingRunnables.clear()
+        }
+        val now = SystemClock.elapsedRealtime()
+        if (now - lastVibrateMs < 400L) {
+            try {
+                vibrator?.cancel()
+            } catch (_: Throwable) {}
+        }
+        lastModeMs.clear()
     }
 
     fun resetAdaptiveContext() {
@@ -194,6 +249,7 @@ class VibratorDriver(private val vibrator: Vibrator?, private val analyzer: Beat
         highWeight = 0.6f
         prevTotalEnergy = 0f
         prevLowEnergy = 0f
+        prevMidEnergy = 0f
         RhythmicLog.d(TAG, "✅ [ADAPTIVE-RESET] Context fully reset! Ready to relearn Phira's audio characteristics.")
     }
 
@@ -236,10 +292,13 @@ class VibratorDriver(private val vibrator: Vibrator?, private val analyzer: Beat
         smoothDominance(currentDominant, lowEnergy, midEnergy, highEnergy)
 
         val lowAttack = (lowEnergy - prevLowEnergy).coerceAtLeast(0f)
+        val midAttack = (midEnergy - prevMidEnergy).coerceAtLeast(0f)
         val totalEnergy = (lowEnergy * lowWeight + midEnergy * midWeight + highEnergy * highWeight) / (lowWeight + midWeight + highWeight)
 
         val dominantLow = lowEnergy > midEnergy && lowEnergy > highEnergy
-        val isRising = lowAttack > 0.04f || totalEnergy > prevTotalEnergy * 1.15f
+        // A rising *attack*, not a slowly building level. The old "total energy grew 15%" clause
+        // fired during fades/held notes, which felt like hitting blindly on sustained sound.
+        val isRising = lowAttack > 0.05f || midAttack > 0.06f
 
         val effectiveThresholds = calculateEffectiveThresholds(totalEnergy)
 
@@ -291,7 +350,7 @@ class VibratorDriver(private val vibrator: Vibrator?, private val analyzer: Beat
                 vibrateOnceSmart(VibrationParams.KEY_RISING_TAP, dur, finalAmp, nowMs)
             }
 
-            modeEnabled(VibrationParams.KEY_LONG_PULSE) && !analysis.beat && lowEnergy > effectiveThresholds[0] * 1.3f && (dominantLow || lowAttack > 0.06f) && bandEnergy(bands, VibrationParams.KEY_LONG_PULSE) > 0.03f -> {
+            modeEnabled(VibrationParams.KEY_LONG_PULSE) && !analysis.beat && lowEnergy > effectiveThresholds[0] * 1.3f && lowAttack > 0.05f && bandEnergy(bands, VibrationParams.KEY_LONG_PULSE) > 0.03f -> {
                 val dur = modeDur(VibrationParams.KEY_LONG_PULSE)
                 currentMode = "🔊 长脉动"
                 RhythmicLog.vibrationFrame = true
@@ -300,7 +359,7 @@ class VibratorDriver(private val vibrator: Vibrator?, private val analyzer: Beat
                 vibrateOnce(dur, finalAmp, nowMs)
             }
 
-            modeEnabled(VibrationParams.KEY_EMOTION_PULSE) && !analysis.beat && totalEnergy > effectiveThresholds[2] * 1.15f && (isRising || midEnergy > 0.48f) && bandEnergy(bands, VibrationParams.KEY_EMOTION_PULSE) > 0.03f -> {
+            modeEnabled(VibrationParams.KEY_EMOTION_PULSE) && !analysis.beat && totalEnergy > effectiveThresholds[2] * 1.15f && (lowAttack > 0.03f || midAttack > 0.04f) && bandEnergy(bands, VibrationParams.KEY_EMOTION_PULSE) > 0.03f -> {
                 val dur = modeDur(VibrationParams.KEY_EMOTION_PULSE)
                 currentMode = "🔄 情感脉动"
                 RhythmicLog.vibrationFrame = true
@@ -309,7 +368,15 @@ class VibratorDriver(private val vibrator: Vibrator?, private val analyzer: Beat
                 vibrateOnce(dur, finalAmp, nowMs)
             }
 
-            modeEnabled(VibrationParams.KEY_SOFT_TICK) && !analysis.beat && totalEnergy > effectiveThresholds[3] * 1.5f && nowMs - lastVibrateMs > 120L && bandEnergy(bands, VibrationParams.KEY_SOFT_TICK) > 0.03f -> {
+            // The light detail tick must be a *proportionally* meaningful attack, not any tiny FFT
+            // wobble. In uniform/sustained passages the frame-to-frame rise is only a few percent of
+            // the current energy, and the old absolute-only gate (0.025/0.03 with a 60ms gap) fired
+            // several ticks in a row with no real beat accent. Requiring the rise to also exceed ~20%
+            // of the current band energy, plus a wider pacing gap, keeps genuine accents while
+            // silencing the "several quick ticks in a flat section" case.
+            modeEnabled(VibrationParams.KEY_SOFT_TICK) && !analysis.beat && totalEnergy > effectiveThresholds[3] * 1.5f &&
+                ((lowAttack > 0.04f && lowAttack > lowEnergy * 0.20f) || (midAttack > 0.05f && midAttack > midEnergy * 0.20f)) &&
+                nowMs - lastVibrateMs > 100L && bandEnergy(bands, VibrationParams.KEY_SOFT_TICK) > 0.03f -> {
                 currentMode = "✨ 柔和细节"
                 RhythmicLog.vibrationFrame = true
                 val dur = modeDur(VibrationParams.KEY_SOFT_TICK)
@@ -326,6 +393,7 @@ class VibratorDriver(private val vibrator: Vibrator?, private val analyzer: Beat
 
         prevTotalEnergy = totalEnergy
         prevLowEnergy = lowEnergy
+        prevMidEnergy = midEnergy
     }
 
     private fun updateHistory(lowEnergy: Float, midEnergy: Float, highEnergy: Float, bands: FloatArray) {
@@ -422,14 +490,35 @@ class VibratorDriver(private val vibrator: Vibrator?, private val analyzer: Beat
         )
     }
 
-    private fun vibrateOnceSmart(modeKey: String, durationMs: Long, amplitude: Float, nowMs: Long) {
-        vibrateOnce(durationMs, amplitude, nowMs)
+    /**
+     * Only the lightest detail tick keeps an extra gap. Beat-driven short pulses are paced by
+     * [effectiveMinIntervalMs] alone — stacking another 90-120ms per-mode cooldown on top dropped
+     * roughly half of the short vibrations in dense passages. The detail tick is intentionally paced
+     * out more, because in near-uniform passages it should not rattle off several times in a row.
+     */
+    private fun modeCooldownMs(modeKey: String): Long = when (modeKey) {
+        VibrationParams.KEY_SOFT_TICK -> 120L
+        else -> 0L
     }
 
-    private fun vibrateOnce(durationMs: Long, amplitude: Float, nowMs: Long) {
-        if (nowMs - lastVibrateMs < effectiveMinIntervalMs) return
+    private fun vibrateOnceSmart(modeKey: String, durationMs: Long, amplitude: Float, nowMs: Long) {
+        val cooldown = modeCooldownMs(modeKey)
+        if (cooldown > 0L) {
+            // Do NOT use Long.MIN_VALUE as "never": nowMs - Long.MIN_VALUE overflows to a negative
+            // value, which made every first call look like it was still cooling down. Because the
+            // timestamp was only recorded on success, the mode then never fired at all.
+            val last = lastModeMs[modeKey]
+            if (last != null && nowMs - last < cooldown) return
+        }
+        if (vibrateOnce(durationMs, amplitude, nowMs)) {
+            lastModeMs[modeKey] = nowMs
+        }
+    }
 
-        try {
+    private fun vibrateOnce(durationMs: Long, amplitude: Float, nowMs: Long): Boolean {
+        if (nowMs - lastVibrateMs < effectiveMinIntervalMs) return false
+
+        return try {
             scheduleVibration(
                 VibrationEffect.createOneShot(
                     durationMs,
@@ -437,7 +526,10 @@ class VibratorDriver(private val vibrator: Vibrator?, private val analyzer: Beat
                 )
             )
             lastVibrateMs = nowMs
-        } catch (_: Exception) {}
+            true
+        } catch (_: Exception) {
+            false
+        }
     }
 
     private fun scheduleVibration(effect: VibrationEffect) {

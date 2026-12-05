@@ -26,8 +26,22 @@ object RhythmicConstants {
     const val ACTION_LIVE_STATUS = "com.lyon.rhythmictouch.ACTION_LIVE_STATUS"
     const val ACTION_OBSERVE_START = "com.lyon.rhythmictouch.ACTION_OBSERVE_START"
     const val ACTION_OBSERVE_STOP = "com.lyon.rhythmictouch.ACTION_OBSERVE_STOP"
+    const val ACTION_OBSERVE_START_TILE = "com.lyon.rhythmictouch.ACTION_OBSERVE_START_TILE"
+    const val ACTION_OBSERVE_STOP_TILE = "com.lyon.rhythmictouch.ACTION_OBSERVE_STOP_TILE"
     const val ACTION_TEST_VIBRATION = "com.lyon.rhythmictouch.ACTION_TEST_VIBRATION"
     const val ACTION_SYNC_AAUDIO_INTERVAL = "com.lyon.rhythmictouch.ACTION_SYNC_AAUDIO_INTERVAL"
+
+    /** External FFT frames (Phira's Oboe hook and the MediaProjection fallback both use this). */
+    const val ACTION_EXTERNAL_FFT_DATA = "com.lyon.rhythmictouch.ACTION_PHIRA_FFT_DATA"
+    const val EXTRA_FFT_DATA = "fft_data"
+    const val EXTRA_SAMPLING_RATE = "sampling_rate"
+    const val EXTRA_SOURCE_APP = "source_app"
+
+    /** Broadcast from the capture service so the UI can reflect the real running state. */
+    const val ACTION_GLOBAL_CAPTURE_STATE = "com.lyon.rhythmictouch.ACTION_GLOBAL_CAPTURE_STATE"
+    const val EXTRA_CAPTURE_RUNNING = "capture_running"
+
+    const val KEY_COMPAT_CAPTURE = "compat_capture"
 
     const val EXTRA_ACTIVE = "active"
     const val EXTRA_LEVEL = "level"
@@ -60,6 +74,13 @@ object RhythmicConstants {
     const val DEFAULT_VIBRATION_DELAY = 0
     const val DEFAULT_AAUDIO_INTERVAL_MS = 100
     const val KEY_SYNC_AAUDIO_WITH_AUDIOTRACK = "sync_aaudio_with_audiotrack"
+
+    /**
+     * Bump this whenever the calibration algorithm changes so devices stop reusing a value that
+     * was produced by an older (buggy) run. The old logic always returned the *largest* tested
+     * interval (80ms on capable hardware), which over-throttled short vibrations.
+     */
+    const val VIBRATOR_CAL_VERSION = 2
     const val DEFAULT_SYNC_AAUDIO_WITH_AUDIOTRACK = true
 
     const val KEY_FLAT_DETECTION = "flat_detection"

@@ -216,4 +216,24 @@
     <string name="label_auto">Auto</string>
     <string name="setting_language">Language</string>
     <string name="language_system">Follow System</string>
+
+    <!-- Quick settings tile -->
+    <string name="tile_label">Rhythmic Touch</string>
+    <string name="tile_status_off">Off</string>
+    <string name="tile_subtitle_playing">Playing: %1$s · %2$s</string>
+    <string name="tile_subtitle_idle">Idle · %s</string>
+    <string name="tile_default_profile">Default profile</string>
+
+    <!-- Screen-capture audio compatibility -->
+    <string name="setting_compat_capture">Screen-capture audio (compat)</string>
+    <string name="setting_compat_capture_desc">When the global visualizer is unavailable (e.g. Android 13), capture media audio through system screen capture to detect rhythm. Requires microphone and screen-capture permission; some apps may disallow capture.</string>
+    <string name="setting_compat_capture_running">Compatible capture running · audio from screen capture</string>
+    <string name="setting_compat_capture_requires">Requires Android 10 or newer</string>
+    <string name="toast_compat_need_record">Microphone permission is required to capture audio</string>
+    <string name="toast_compat_projection_denied">Screen-capture permission denied; compat mode not enabled</string>
+    <string name="toast_compat_start_failed">Failed to start compatible capture</string>
+    <string name="capture_channel_name">Rhythmic Touch · Audio capture</string>
+    <string name="capture_channel_desc">Captures media audio for rhythm detection when the global visualizer is unavailable</string>
+    <string name="capture_notification_title">Compatible capture running</string>
+    <string name="capture_notification_desc">Capturing media audio to detect rhythm</string>
 </resources>

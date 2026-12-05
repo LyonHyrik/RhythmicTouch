@@ -148,6 +148,26 @@ class AudioCapturer private constructor() {
         }
     }
 
+    /**
+     * Release the Visualizer without destroying the capturer, so it can be re-attached later.
+     * Used when nothing is playing: keeping a Visualizer on a paused session holds that app's
+     * audio focus and blocks detecting a second, genuinely-playing app.
+     */
+    fun detach() {
+        enabled = false
+        val old = visualizer
+        visualizer = null
+        try {
+            old?.enabled = false
+        } catch (_: Throwable) {
+        }
+        try {
+            old?.release()
+        } catch (_: Throwable) {
+        }
+        currentSession = Int.MIN_VALUE
+    }
+
     fun stop() {
         enabled = false
         try {

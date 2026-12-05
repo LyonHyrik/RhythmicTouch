@@ -141,6 +141,14 @@ class MainHook : IXposedHookLoadPackage {
                                     @Suppress("DEPRECATION")
                                     app.applicationContext.registerReceiver(configReceiver, filter)
                                 }
+                                if (config.syncAaudioWithAudioTrack) {
+                                    try {
+                                        app.applicationContext.sendBroadcast(
+                                            Intent(RhythmicConstants.ACTION_REQUEST_DETECTED_INTERVAL)
+                                        )
+                                        XposedBridge.log("[RhythmicTouch-Phira] 📡 Requesting detected interval at startup")
+                                    } catch (_: Exception) {}
+                                }
                             } catch (ctxEx: Exception) {
                                 XposedBridge.log("[RhythmicTouch-Phira] ⚠️ Config init failed: ${ctxEx.message}")
                             }

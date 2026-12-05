@@ -370,8 +370,9 @@ class AAudioInterceptor private constructor() {
     }
 
     private fun processAudioData(buffer: ByteArray, offset: Int, size: Int, source: String) {
+        if (!RhythmicRuntime.detectionEnabled) return
         if (size < 64) return
-        
+
         val now = SystemClock.elapsedRealtime()
         
         if (now - lastInterceptMs < interceptIntervalMs) return

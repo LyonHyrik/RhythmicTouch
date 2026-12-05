@@ -12,8 +12,8 @@ android {
         applicationId = "com.lyon.rhythmictouch"
         minSdk = 28
         targetSdk = 36
-        versionCode = 7
-        versionName = "1.0.6"
+        versionCode = 8
+        versionName = "1.0.7"
     }
 
     buildFeatures {

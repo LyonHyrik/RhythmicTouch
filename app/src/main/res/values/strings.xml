@@ -216,4 +216,24 @@
     <string name="label_auto">自动</string>
     <string name="setting_language">语言</string>
     <string name="language_system">跟随系统</string>
+
+    <!-- Quick settings tile -->
+    <string name="tile_label">音律触感</string>
+    <string name="tile_status_off">已关闭</string>
+    <string name="tile_subtitle_playing">正在播放：%1$s · %2$s</string>
+    <string name="tile_subtitle_idle">待机 · %s</string>
+    <string name="tile_default_profile">默认配置</string>
+
+    <!-- Screen-capture audio compatibility -->
+    <string name="setting_compat_capture">投屏录音兼容模式</string>
+    <string name="setting_compat_capture_desc">当全局可视化器不可用（如 Android 13）时，通过系统投屏采集媒体音频来识别节奏。需要授予录音与投屏权限，部分应用可能禁止被采集。</string>
+    <string name="setting_compat_capture_running">兼容采集运行中 · 音频来自系统投屏</string>
+    <string name="setting_compat_capture_requires">需要 Android 10 及以上系统</string>
+    <string name="toast_compat_need_record">需要录音权限才能采集音频</string>
+    <string name="toast_compat_projection_denied">未授予投屏权限，兼容模式未启用</string>
+    <string name="toast_compat_start_failed">兼容采集启动失败</string>
+    <string name="capture_channel_name">音律触感 · 兼容采集</string>
+    <string name="capture_channel_desc">在全局可视化器不可用时采集媒体音频以识别节奏</string>
+    <string name="capture_notification_title">兼容采集运行中</string>
+    <string name="capture_notification_desc">正在采集媒体音频以检测节奏</string>
 </resources>

@@ -56,6 +56,7 @@ object SystemUiHaptics {
     }
 
     fun onAaudioFftData(fft: ByteArray, samplingRate: Int) {
+        if (!RhythmicRuntime.detectionEnabled) return
         engine?.onExternalFftData(fft, samplingRate)
     }
 
@@ -64,8 +65,10 @@ object SystemUiHaptics {
             addAction(RhythmicConstants.ACTION_REFRESH_CONFIG)
             addAction(RhythmicConstants.ACTION_OBSERVE_START)
             addAction(RhythmicConstants.ACTION_OBSERVE_STOP)
+            addAction(RhythmicConstants.ACTION_OBSERVE_START_TILE)
+            addAction(RhythmicConstants.ACTION_OBSERVE_STOP_TILE)
             addAction(RhythmicConstants.ACTION_TEST_VIBRATION)
-            addAction("com.lyon.rhythmictouch.ACTION_PHIRA_FFT_DATA")
+            addAction(RhythmicConstants.ACTION_EXTERNAL_FFT_DATA)
             addAction(RhythmicConstants.ACTION_SYNC_AAUDIO_INTERVAL)
             addAction(RhythmicConstants.ACTION_REQUEST_DETECTED_INTERVAL)
         }
@@ -93,14 +96,16 @@ object SystemUiHaptics {
                     }
                     RhythmicConstants.ACTION_OBSERVE_START -> e.setObserving(true)
                     RhythmicConstants.ACTION_OBSERVE_STOP -> e.setObserving(false)
+                    RhythmicConstants.ACTION_OBSERVE_START_TILE -> e.setObserving(true, fromTile = true)
+                    RhythmicConstants.ACTION_OBSERVE_STOP_TILE -> e.setObserving(false, fromTile = true)
                     RhythmicConstants.ACTION_TEST_VIBRATION -> {
                         val modeKey = intent.getStringExtra(RhythmicConstants.EXTRA_TEST_MODE_KEY)
                         if (modeKey != null) e.testVibration(modeKey)
                     }
-                    "com.lyon.rhythmictouch.ACTION_PHIRA_FFT_DATA" -> {
-                        val fftData = intent.getByteArrayExtra("fft_data")
-                        val samplingRate = intent.getIntExtra("sampling_rate", 44100)
-                        val sourceApp = intent.getStringExtra("source_app") ?: "unknown"
+                    RhythmicConstants.ACTION_EXTERNAL_FFT_DATA -> {
+                        val fftData = intent.getByteArrayExtra(RhythmicConstants.EXTRA_FFT_DATA)
+                        val samplingRate = intent.getIntExtra(RhythmicConstants.EXTRA_SAMPLING_RATE, 44100)
+                        val sourceApp = intent.getStringExtra(RhythmicConstants.EXTRA_SOURCE_APP) ?: "unknown"
                         
                         if (fftData != null && fftData.isNotEmpty()) {
                             log("🎮📥 Received FFT data from $sourceApp: ${fftData.size} bytes, rate=$samplingRate")
